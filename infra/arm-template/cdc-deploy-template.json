@@ -1,0 +1,360 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "location": {
+      "type": "string",
+      "defaultValue": "southeastasia"
+    },
+    "vnetName": {
+      "type": "string",
+      "defaultValue": "cdc-vnet"
+    },
+    "storageAccountName": {
+      "type": "string",
+      "defaultValue": "cdcstorageexample",
+      "metadata": { "description": "Must be globally unique across all of Azure, lowercase letters and numbers only." }
+    },
+    "acrName": {
+      "type": "string",
+      "defaultValue": "cdcacrexample",
+      "metadata": { "description": "Must be globally unique across all of Azure." }
+    },
+    "logAnalyticsWorkspaceName": {
+      "type": "string",
+      "defaultValue": "cdc-logs"
+    },
+    "containerAppEnvName": {
+      "type": "string",
+      "defaultValue": "cdc-env"
+    },
+    "containerAppName": {
+      "type": "string",
+      "defaultValue": "cdc-app"
+    },
+    "allowedClientIp": {
+      "type": "string",
+      "defaultValue": "0.0.0.0",
+      "metadata": { "description": "Your own IP, if you need direct storage access for debugging. Otherwise leave as-is." }
+    },
+    "onelakeSpSecret": {
+      "type": "securestring",
+      "metadata": { "description": "Fresh Service Principal client secret — generate via Entra ID > App registrations > (your app) > Certificates & secrets." }
+    },
+    "azureTenantId": {
+      "type": "string",
+      "metadata": { "description": "Your Microsoft Entra tenant ID." }
+    },
+    "azureClientId": {
+      "type": "string",
+      "metadata": { "description": "Your Service Principal application (client) ID." }
+    },
+    "fabricWorkspaceId": {
+      "type": "string",
+      "metadata": { "description": "Target Microsoft Fabric workspace GUID." }
+    },
+    "fabricLakehouseId": {
+      "type": "string",
+      "metadata": { "description": "Target Microsoft Fabric Lakehouse GUID." }
+    },
+    "cdcConsumerImageTag": {
+      "type": "string",
+      "defaultValue": "1.0.11"
+    }
+  },
+  "variables": {
+    "acaSubnetId": "[resourceId('Microsoft.Network/virtualNetworks/subnets', parameters('vnetName'), 'aca-subnet')]",
+    "envId": "[resourceId('Microsoft.App/managedEnvironments', parameters('containerAppEnvName'))]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2025-05-01",
+      "name": "[parameters('vnetName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "addressSpace": { "addressPrefixes": ["10.0.0.0/16"] },
+        "enableDdosProtection": false,
+        "subnets": [
+          {
+            "name": "aca-subnet",
+            "properties": {
+              "addressPrefix": "10.0.0.0/23",
+              "delegations": [
+                {
+                  "name": "aca-delegation",
+                  "properties": { "serviceName": "Microsoft.App/environments" }
+                }
+              ],
+              "privateEndpointNetworkPolicies": "Disabled",
+              "serviceEndpoints": [
+                { "service": "Microsoft.Storage", "locations": ["southeastasia", "eastasia"] }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Storage/storageAccounts",
+      "apiVersion": "2026-04-01",
+      "name": "[parameters('storageAccountName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('vnetName'))]"
+      ],
+      "kind": "FileStorage",
+      "sku": { "name": "Premium_LRS", "tier": "Premium" },
+      "properties": {
+        "allowBlobPublicAccess": false,
+        "allowCrossTenantReplication": false,
+        "largeFileSharesState": "Enabled",
+        "minimumTlsVersion": "TLS1_0",
+        "supportsHttpsTrafficOnly": false,
+        "publicNetworkAccess": "Enabled",
+        "encryption": {
+          "keySource": "Microsoft.Storage",
+          "services": {
+            "blob": { "enabled": true, "keyType": "Account" },
+            "file": { "enabled": true, "keyType": "Account" }
+          }
+        },
+        "networkAcls": {
+          "bypass": "AzureServices",
+          "defaultAction": "Deny",
+          "ipRules": [{ "action": "Allow", "value": "[parameters('allowedClientIp')]" }],
+          "virtualNetworkRules": [{ "action": "Allow", "id": "[variables('acaSubnetId')]" }]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Storage/storageAccounts/fileServices",
+      "apiVersion": "2026-04-01",
+      "name": "[concat(parameters('storageAccountName'), '/default')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts', parameters('storageAccountName'))]"
+      ],
+      "sku": { "name": "Premium_LRS", "tier": "Premium" },
+      "properties": {
+        "protocolSettings": { "smb": { "multichannel": { "enabled": true } } },
+        "shareDeleteRetentionPolicy": { "enabled": true, "days": 7 }
+      }
+    },
+    {
+      "type": "Microsoft.Storage/storageAccounts/fileServices/shares",
+      "apiVersion": "2026-04-01",
+      "name": "[concat(parameters('storageAccountName'), '/default/kafka-data')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts/fileServices', parameters('storageAccountName'), 'default')]"
+      ],
+      "properties": {
+        "accessTier": "Premium",
+        "enabledProtocols": "NFS",
+        "rootSquash": "NoRootSquash",
+        "shareQuota": 100
+      }
+    },
+    {
+      "type": "Microsoft.ContainerRegistry/registries",
+      "apiVersion": "2025-04-01",
+      "name": "[parameters('acrName')]",
+      "location": "[parameters('location')]",
+      "sku": { "name": "Basic", "tier": "Basic" },
+      "properties": { "adminUserEnabled": true }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces",
+      "apiVersion": "2025-02-01",
+      "name": "[parameters('logAnalyticsWorkspaceName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "sku": { "name": "PerGB2018" },
+        "retentionInDays": 30
+      }
+    },
+    {
+      "type": "Microsoft.App/managedEnvironments",
+      "apiVersion": "2026-01-01",
+      "name": "[parameters('containerAppEnvName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('vnetName'))]",
+        "[resourceId('Microsoft.OperationalInsights/workspaces', parameters('logAnalyticsWorkspaceName'))]"
+      ],
+      "properties": {
+        "appLogsConfiguration": {
+          "destination": "log-analytics",
+          "logAnalyticsConfiguration": {
+            "customerId": "[reference(resourceId('Microsoft.OperationalInsights/workspaces', parameters('logAnalyticsWorkspaceName')), '2025-02-01').customerId]",
+            "sharedKey": "[listKeys(resourceId('Microsoft.OperationalInsights/workspaces', parameters('logAnalyticsWorkspaceName')), '2025-02-01').primarySharedKey]"
+          }
+        },
+        "vnetConfiguration": {
+          "infrastructureSubnetId": "[variables('acaSubnetId')]",
+          "internal": false
+        },
+        "workloadProfiles": [{ "name": "Consumption", "workloadProfileType": "Consumption" }],
+        "zoneRedundant": false
+      }
+    },
+    {
+      "type": "Microsoft.App/managedEnvironments/storages",
+      "apiVersion": "2026-01-01",
+      "name": "[concat(parameters('containerAppEnvName'), '/kafka-nfs')]",
+      "dependsOn": [
+        "[variables('envId')]",
+        "[resourceId('Microsoft.Storage/storageAccounts/fileServices/shares', parameters('storageAccountName'), 'default', 'kafka-data')]"
+      ],
+      "properties": {
+        "nfsAzureFile": {
+          "accessMode": "ReadWrite",
+          "server": "[concat(parameters('storageAccountName'), '.file.core.windows.net')]",
+          "shareName": "[concat('/', parameters('storageAccountName'), '/kafka-data')]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.App/containerapps",
+      "apiVersion": "2026-01-01",
+      "name": "[parameters('containerAppName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[variables('envId')]",
+        "[resourceId('Microsoft.ContainerRegistry/registries', parameters('acrName'))]",
+        "[resourceId('Microsoft.App/managedEnvironments/storages', parameters('containerAppEnvName'), 'kafka-nfs')]"
+      ],
+      "identity": { "type": "None" },
+      "properties": {
+        "managedEnvironmentId": "[variables('envId')]",
+        "configuration": {
+          "activeRevisionsMode": "Single",
+          "ingress": {
+            "external": true,
+            "targetPort": 3000,
+            "transport": "Http",
+            "allowInsecure": false,
+            "traffic": [{ "latestRevision": true, "weight": 100 }]
+          },
+          "registries": [
+            {
+              "server": "[concat(parameters('acrName'), '.azurecr.io')]",
+              "username": "[parameters('acrName')]",
+              "passwordSecretRef": "acr-password"
+            }
+          ],
+          "secrets": [
+            {
+              "name": "acr-password",
+              "value": "[listCredentials(resourceId('Microsoft.ContainerRegistry/registries', parameters('acrName')), '2025-04-01').passwords[0].value]"
+            },
+            { "name": "onelake-sp-secret", "value": "[parameters('onelakeSpSecret')]" }
+          ]
+        },
+        "template": {
+          "terminationGracePeriodSeconds": 120,
+          "containers": [
+            {
+              "name": "kafka",
+              "image": "apache/kafka:latest",
+              "env": [
+                { "name": "KAFKA_NODE_ID", "value": "1" },
+                { "name": "KAFKA_PROCESS_ROLES", "value": "broker,controller" },
+                { "name": "KAFKA_LISTENERS", "value": "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093" },
+                { "name": "KAFKA_ADVERTISED_LISTENERS", "value": "PLAINTEXT://localhost:9092" },
+                { "name": "KAFKA_CONTROLLER_QUORUM_VOTERS", "value": "1@localhost:9093" },
+                { "name": "KAFKA_CONTROLLER_LISTENER_NAMES", "value": "CONTROLLER" },
+                { "name": "KAFKA_INTER_BROKER_LISTENER_NAME", "value": "PLAINTEXT" },
+                { "name": "KAFKA_LOG_DIRS", "value": "/var/lib/kafka/data" },
+                { "name": "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "value": "1" },
+                { "name": "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "value": "1" },
+                { "name": "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "value": "1" },
+                { "name": "KAFKA_AUTO_CREATE_TOPICS_ENABLE", "value": "true" }
+              ],
+              "resources": { "cpu": 1, "memory": "2Gi" },
+              "volumeMounts": [{ "volumeName": "kafka-storage", "mountPath": "/var/lib/kafka/data" }]
+            },
+            {
+              "name": "debezium",
+              "image": "quay.io/debezium/connect:3.4",
+              "env": [
+                { "name": "BOOTSTRAP_SERVERS", "value": "localhost:9092" },
+                { "name": "GROUP_ID", "value": "1" },
+                { "name": "CONFIG_STORAGE_TOPIC", "value": "connect_configs" },
+                { "name": "OFFSET_STORAGE_TOPIC", "value": "connect_offsets" },
+                { "name": "STATUS_STORAGE_TOPIC", "value": "connect_statuses" },
+                { "name": "CONFIG_STORAGE_REPLICATION_FACTOR", "value": "1" },
+                { "name": "OFFSET_STORAGE_REPLICATION_FACTOR", "value": "1" },
+                { "name": "STATUS_STORAGE_REPLICATION_FACTOR", "value": "1" }
+              ],
+              "resources": { "cpu": 1.5, "memory": "3Gi" }
+            },
+            {
+              "name": "schema-registry",
+              "image": "apicurio/apicurio-registry-mem:2.5.0.Final",
+              "env": [
+                { "name": "REGISTRY_AUTH_ANONYMOUS_READ_ACCESS_ENABLED", "value": "true" },
+                { "name": "QUARKUS_HTTP_PORT", "value": "8081" }
+              ],
+              "resources": { "cpu": 0.25, "memory": "0.5Gi" }
+            },
+            {
+              "name": "cdc-consumer",
+              "image": "[concat(parameters('acrName'), '.azurecr.io/cdc-consumer:', parameters('cdcConsumerImageTag'))]",
+              "env": [
+                { "name": "KAFKA_BOOTSTRAP", "value": "localhost:9092" },
+                { "name": "KAFKA_GROUP_ID", "value": "cdc-onelake-writer" },
+                { "name": "SCHEMA_REGISTRY_URL", "value": "http://localhost:8081" },
+                { "name": "AZURE_TENANT_ID", "value": "[parameters('azureTenantId')]" },
+                { "name": "AZURE_CLIENT_ID", "value": "[parameters('azureClientId')]" },
+                { "name": "AZURE_CLIENT_SECRET", "secretRef": "onelake-sp-secret" },
+                { "name": "FABRIC_WORKSPACE_ID", "value": "[parameters('fabricWorkspaceId')]" },
+                { "name": "FABRIC_LAKEHOUSE_ID", "value": "[parameters('fabricLakehouseId')]" },
+                { "name": "BATCH_SIZE", "value": "500" },
+                { "name": "FLUSH_INTERVAL_SEC", "value": "60" },
+                { "name": "MAX_RETRIES", "value": "5" }
+              ],
+              "resources": { "cpu": 0.5, "memory": "1Gi" }
+            },
+            {
+              "name": "prometheus",
+              "image": "prom/prometheus:latest",
+              "args": [
+                "--config.file=/mnt/nfs/prometheus.yml",
+                "--storage.tsdb.path=/prometheus",
+                "--storage.tsdb.retention.time=7d",
+                "--web.enable-lifecycle"
+              ],
+              "resources": { "cpu": 0.25, "memory": "0.5Gi" },
+              "volumeMounts": [{ "volumeName": "kafka-storage", "mountPath": "/mnt/nfs" }]
+            },
+            {
+              "name": "grafana",
+              "image": "grafana/grafana:latest",
+              "env": [
+                { "name": "GF_AUTH_ANONYMOUS_ENABLED", "value": "true" },
+                { "name": "GF_AUTH_ANONYMOUS_ORG_ROLE", "value": "Admin" },
+                { "name": "GF_AUTH_DISABLE_LOGIN_FORM", "value": "true" },
+                { "name": "GF_USERS_DEFAULT_THEME", "value": "dark" }
+              ],
+              "resources": { "cpu": 0.25, "memory": "0.5Gi" }
+            }
+          ],
+          "scale": {
+            "minReplicas": 1,
+            "maxReplicas": 1,
+            "rules": [{ "name": "http-scaler", "http": { "metadata": { "concurrentRequests": "10" } } }]
+          },
+          "volumes": [
+            { "name": "kafka-storage", "storageType": "NfsAzureFile", "storageName": "kafka-nfs" }
+          ]
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "containerAppFqdn": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.App/containerapps', parameters('containerAppName'))).configuration.ingress.fqdn]"
+    }
+  }
+}

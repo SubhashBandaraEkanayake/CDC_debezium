@@ -1,0 +1,43 @@
+# Copy this file to terraform.tfvars and fill in real values.
+# NEVER commit terraform.tfvars (with real secrets) to git.
+
+subscription_id = "<your-subscription-id>"
+tenant_id       = "<your-tenant-id>"
+
+sp_client_id     = "<your-service-principal-app-id>"
+sp_client_secret = "<run: az ad app credential reset --id <sp-app-id> --query password -o tsv>"
+
+resource_group_name = "cdc-rg"
+location             = "southeastasia"
+
+acr_name              = "cdcacrexample2026"     # must be globally unique
+storage_account_name  = "cdcstorageexample2026" # must be globally unique, lowercase
+
+fabric_workspace_id = "<your-fabric-workspace-guid>"
+fabric_lakehouse_id  = "<your-fabric-lakehouse-guid>"
+
+postgres_host = "<your-postgres-host>"
+postgres_db   = "<your-db-name>"
+
+# ─────────────────────────────────────────────────────────────────────
+# Pull these two maps directly from a live export before relying on
+# this for a real deployment:
+#   az containerapp show --name <app> --resource-group <rg> \
+#     --query "properties.template.containers[?name=='kafka'].env" -o json
+#
+# Then convert each {name, value} pair into the map format below.
+# ─────────────────────────────────────────────────────────────────────
+kafka_env_overrides = {
+  KAFKA_NODE_ID       = "1"
+  KAFKA_PROCESS_ROLES = "broker,controller"
+  # ... paste every remaining Kafka env var from your export here
+}
+
+debezium_env_overrides = {
+  BOOTSTRAP_SERVERS    = "localhost:9092"
+  GROUP_ID              = "1"
+  CONFIG_STORAGE_TOPIC = "connect_configs"
+  OFFSET_STORAGE_TOPIC = "connect_offsets"
+  STATUS_STORAGE_TOPIC = "connect_statuses"
+  # ... paste every remaining Debezium env var from your export here
+}
